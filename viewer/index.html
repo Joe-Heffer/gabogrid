@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>g3d viewer</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #9ea8b3; font: 13px system-ui, sans-serif; overflow: hidden; }
+  #ui { position: fixed; top: 8px; left: 8px; background: #fffd; padding: 8px 10px; border-radius: 6px;
+        display: flex; flex-direction: column; gap: 6px; min-width: 220px; }
+  #ui label { display: flex; gap: 6px; align-items: center; }
+  #ui select { flex: 1; }
+  #info { color: #333; white-space: pre; font: 12px ui-monospace, monospace; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="ui">
+  <label>Asset <select id="asset"></select></label>
+  <label>Anim <select id="anim"><option value="">(rest)</option></select></label>
+  <label><input type="checkbox" id="wire"> wireframe</label>
+  <label><input type="checkbox" id="ship"> optimised (out/ship)</label>
+  <label><input type="checkbox" id="extras" checked> show extras points</label>
+  <div id="info"></div>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9ea8b3);
+const camera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.01, 2000);
+const controls = new OrbitControls(camera, renderer.domElement);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x667788, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048);
+scene.add(sun);
+const grid = new THREE.GridHelper(20, 20, 0x444444, 0x777777);
+scene.add(grid);
+
+const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
+const $ = (id) => document.getElementById(id);
+let root = null, mixer = null, clips = [], marks = null;
+const clock = new THREE.Clock();
+
+async function list() {
+  const m = await (await fetch('../out/manifest.json', { cache: 'no-store' })).json();
+  $('asset').innerHTML = Object.keys(m).sort().map(k =>
+    `<option value="${k}">${k} (${m[k].tris} tris${m[k].anims.length ? ', ' + m[k].anims.length + ' anim' : ''})</option>`).join('');
+  const want = new URLSearchParams(location.search).get('a');
+  if (want && m[want]) $('asset').value = want;
+  load();
+}
+
+function load() {
+  const name = $('asset').value;
+  const url = `../out/${$('ship').checked ? 'ship/' : ''}${name}.glb?t=${Date.now()}`;
+  loader.load(url, (g) => {
+    if (root) scene.remove(root);
+    if (marks) scene.remove(marks);
+    root = g.scene; clips = g.animations;
+    let tris = 0;
+    root.traverse(o => {
+      if (o.isMesh) {
+        o.castShadow = o.receiveShadow = true;
+        tris += (o.geometry.index ? o.geometry.index.count : o.geometry.attributes.position.count) / 3;
+        o.material.flatShading = true;
+        o.material.wireframe = $('wire').checked;
+      }
+    });
+    scene.add(root);
+    mixer = new THREE.AnimationMixer(root);
+    $('anim').innerHTML = '<option value="">(rest)</option>' + clips.map(c => `<option>${c.name}</option>`).join('');
+    if (clips.length) { $('anim').value = clips.find(c => c.name === 'walk') ? 'walk' : clips[0].name; play(); }
+    addExtras();
+    frame();
+    $('info').textContent = `tris ${tris}\nclips ${clips.map(c => c.name).join(', ') || '-'}`;
+  }, undefined, (e) => { $('info').textContent = 'load failed: ' + url + (($('ship').checked) ? '\n(run g3d build NAME --ship)' : ''); });
+}
+
+function addExtras() {
+  marks = new THREE.Group();
+  const geo = new THREE.ConeGeometry(0.4, 1.4, 5);
+  root.traverse(o => {
+    for (const [k, v] of Object.entries(o.userData || {})) {
+      if (!Array.isArray(v) || !Array.isArray(v[0]) || v[0].length !== 3) continue;
+      const mat = new THREE.MeshStandardMaterial({ color: k.includes('tree') ? 0x2f6b3a : 0x888888, flatShading: true });
+      const inst = new THREE.InstancedMesh(geo, mat, v.length);
+      v.forEach(([x, y, z], i) => {  // Blender (x, y, z) -> glTF/three (x, z, -y)
+        inst.setMatrixAt(i, new THREE.Matrix4().makeTranslation(x, z + 0.7, -y));
+      });
+      inst.castShadow = true;
+      marks.add(inst);
+    }
+  });
+  marks.visible = $('extras').checked;
+  scene.add(marks);
+}
+
+function frame() {
+  const box = new THREE.Box3().setFromObject(root);
+  const size = box.getSize(new THREE.Vector3()), c = box.getCenter(new THREE.Vector3());
+  const r = Math.max(size.length() / 2, 0.2);
+  controls.target.copy(c);
+  camera.position.copy(c).add(new THREE.Vector3(r * 1.4, r * 0.9, r * 1.9));
+  camera.near = r / 100; camera.far = r * 100; camera.updateProjectionMatrix();
+  sun.position.copy(c).add(new THREE.Vector3(r * 2, r * 4, r * 3));
+  sun.target.position.copy(c); scene.add(sun.target);
+  const s = sun.shadow.camera; s.left = s.bottom = -r * 1.5; s.right = s.top = r * 1.5; s.far = r * 10; s.updateProjectionMatrix();
+  const step = r > 15 ? 10 : r > 3 ? 1 : 0.25;
+  grid.scale.setScalar(step); grid.position.set(c.x, box.min.y - 0.002, c.z);
+}
+
+function play() {
+  mixer.stopAllAction();
+  const c = clips.find(c => c.name === $('anim').value);
+  if (c) mixer.clipAction(c).play();
+}
+
+$('asset').onchange = load; $('ship').onchange = load;
+$('anim').onchange = play;
+$('wire').onchange = () => root && root.traverse(o => o.isMesh && (o.material.wireframe = $('wire').checked));
+$('extras').onchange = () => marks && (marks.visible = $('extras').checked);
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+renderer.setAnimationLoop(() => { mixer && mixer.update(clock.getDelta()); controls.update(); renderer.render(scene, camera); });
+list();
+</script>
+</body>
+</html>

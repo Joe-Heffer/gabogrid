@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# g3d — build/validate/export/render low-poly assets with headless Blender.
+#   g3d build NAME [--seed N] [--variants K] [--ship] [--no-render] [--tile PX] [--frame F] [--views front,top,...]
+#   g3d test                      build every assets/*/build.py
+#   g3d inspect FILE.glb          validate + render any GLB
+#   g3d new NAME [CATEGORY]       scaffold assets/NAME/build.py
+#   g3d serve [PORT]              three.js viewer at http://localhost:PORT/viewer/
+set -uo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+cmd="${1:-help}"
+
+case "$cmd" in
+  build|test|inspect)
+    log="$(mktemp -t g3d.XXXXXX)"
+    blender -b --factory-startup --python-exit-code 1 --python "$ROOT/g3d/cli.py" -- "$@" >"$log" 2>&1
+    rc=$?
+    if grep -q '^G3D> ' "$log"; then
+      sed -n 's/^G3D> //p' "$log"
+    else
+      echo "blender exited $rc with no g3d output; tail of log:"; tail -n 15 "$log"
+    fi
+    rm -f "$log"
+    exit $rc ;;
+  new)
+    name="${2:?usage: g3d new NAME [CATEGORY]}"; cat_="${3:-prop}"
+    d="$ROOT/assets/$name"; [[ -e "$d" ]] && { echo "exists: $d"; exit 1; }
+    mkdir -p "$d"
+    cat >"$d/build.py" <<EOF
+from g3d import *
+
+META = dict(category="$cat_", size=None)  # size=(w, d, h) metres to sanity-check
+
+
+def build(seed=0):
+    r = rng(seed)
+    body = box((1, 1, 1), color="wood", bevel=0.03)
+    return body
+EOF
+    echo "assets/$name/build.py" ;;
+  serve)
+    port="${2:-8765}"
+    echo "http://localhost:$port/viewer/"
+    exec python3 -m http.server "$port" -d "$ROOT" ;;
+  *)
+    sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac
